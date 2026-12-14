@@ -1,6 +1,6 @@
 # docklet-ext-postgres
 
-[Docklet](https://github.com/SliverKeigo/docklet-app) 的 PostgreSQL 数据库驱动，基于纯 Rust `postgres` 与 `postgres-native-tls` 实现，**无需安装 `libpq` 客户端**。支持 PostgreSQL 10 至 17，预编译发布覆盖 macOS（`arm64` / `x64`）、Linux（`x64`）与 Windows（`x64`）。
+[Docklet](https://github.com/docklet-db/docklet-app) 的 PostgreSQL 数据库驱动，基于纯 Rust `postgres` 与 `postgres-native-tls` 实现，**无需安装 `libpq` 客户端**。支持 PostgreSQL 10 至 17，预编译发布覆盖 macOS（`arm64` / `x64`）、Linux（`x64`）与 Windows（`x64`）。
 
 ## 安装
 
@@ -8,7 +8,7 @@
 
 ## 功能特性
 
-驱动作为独立进程运行，实现 [docklet-driver-api](https://github.com/SliverKeigo/docklet-driver-api) 协议，支持：
+驱动作为独立进程运行，实现 [docklet-driver-api](https://github.com/docklet-db/docklet-driver-api) 协议，支持：
 
 - **连接与加密**：TLS / SSL 加密连接（`sslMode`: `disable` / `prefer` / `require`）。
 - **完整元数据**：通过 `pg_catalog` 读取模式、表、视图、列、索引、约束、外键、被引用外键、触发器（含触发事件位掩码解析）、表统计信息与 DDL。
