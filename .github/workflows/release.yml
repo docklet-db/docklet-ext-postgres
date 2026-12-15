@@ -5,6 +5,10 @@ on:
     tags: ["v*"]
     branches: ["main"]
     paths:
+      - "src/**"
+      - "tests/**"
+      - "manifest.json"
+      - "scripts/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/release.yml"
@@ -41,6 +45,10 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             native: true
+          - platform: windows-arm64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            native: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +67,7 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
+          rm -rf dist/postgres
           mkdir -p dist/postgres packages
           exe="docklet-driver-postgres"
           [ -f "target/${{ matrix.target }}/release/${exe}.exe" ] && exe="${exe}.exe"
@@ -88,4 +97,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" packages/*.tar.gz driver.json --title "$GITHUB_REF_NAME" \
-            --notes "PostgreSQL driver for Docklet $GITHUB_REF_NAME. Pure Rust (postgres), no libpq needed."
+            --notes "PostgreSQL driver for Docklet $GITHUB_REF_NAME. Pure Rust (tokio-postgres + rustls), supports TLS 1.3 and PgBouncer transaction pooling, no libpq or OpenSSL needed."
