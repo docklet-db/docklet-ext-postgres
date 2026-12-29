@@ -13,7 +13,10 @@ use docklet_driver_api::{
 use docklet_ext_postgres::tls::{
     build_rustls_connector, server_name_for_domain, tls_server_end_point_hash,
 };
-use docklet_ext_postgres::{PostgresDriver, format_error_chain, is_auth_error_text};
+use docklet_ext_postgres::{
+    PostgresDriver, decode_pg_binary, format_error_chain, format_pg_server_version,
+    is_auth_error_text, is_known_binary_type, is_plsql_block, strip_terminator,
+};
 use futures_executor::block_on;
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -276,7 +279,7 @@ fn protocol_hello_reports_synced_versions() {
     let hello: Hello = serde_json::from_value(resp.ok.unwrap()).unwrap();
     assert_eq!(hello.kind, DatabaseKind::Postgres);
     assert_eq!(hello.api_version, "0.1.6");
-    assert_eq!(hello.driver_version, "0.1.3");
+    assert_eq!(hello.driver_version, "0.1.4");
 }
 
 #[test]
@@ -1274,6 +1277,399 @@ fn mock_pg_metadata_ddl_fallbacks_and_view_triggers() {
         "export_ddl pg_index query must filter con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x')"
     );
     assert!(!saw_named_stmt.load(Ordering::SeqCst), "catalog queries must never use named statements");
+    block_on(driver.disconnect(&conn.id)).unwrap();
+    rt.shutdown_background();
+}
+
+#[test]
+fn compat_server_version_formatting_plsql_and_binary_decoders() {
+    // 1. Server version formatting across vanilla PG and major PG-protocol derivatives
+    assert_eq!(
+        format_pg_server_version(
+            Some("15.17"),
+            Some("PostgreSQL 15.17 (PolarDB 15.17.5.0 build abc123) on x86_64-pc-linux-gnu"),
+            &[],
+        )
+        .as_deref(),
+        Some("PolarDB-PG 15.17.5.0 (PG 15.17)")
+    );
+    assert_eq!(
+        format_pg_server_version(
+            Some("15.17"),
+            Some("PostgreSQL 15.17 (PolarDB 15.17.5.0 build abc123) on x86_64-pc-linux-gnu"),
+            &[
+                ("polar_comp_oracle_mode".into(), "on".into()),
+                ("polar_version".into(), "15.17.5.0".into()),
+            ],
+        )
+        .as_deref(),
+        Some("PolarDB-O 15.17.5.0 (Oracle 兼容 · PG 15.17)")
+    );
+    assert_eq!(
+        format_pg_server_version(
+            Some("9.2.4"),
+            Some("(openGauss 5.0.1 build 33b035fd) compiled at 2023-12-15 on x86_64"),
+            &[("sql_compatibility".into(), "A".into())],
+        )
+        .as_deref(),
+        Some("openGauss 5.0.1 (Oracle 兼容 (A))")
+    );
+    assert_eq!(
+        format_pg_server_version(
+            Some("12.0"),
+            Some("KingbaseES V008R006C008B0014 on x86_64-pc-linux-gnu"),
+            &[("database_mode".into(), "oracle".into())],
+        )
+        .as_deref(),
+        Some("KingbaseES V008R006C008B0014 (Oracle 兼容)")
+    );
+    assert_eq!(
+        format_pg_server_version(
+            Some("13.0.0"),
+            Some("CockroachDB CCL v24.1.2 (x86_64-pc-linux-gnu, built 2024/07/01)"),
+            &[],
+        )
+        .as_deref(),
+        Some("CockroachDB CCL v24.1.2")
+    );
+    assert_eq!(
+        format_pg_server_version(
+            Some("16.4"),
+            Some("PostgreSQL 16.4 (Debian 16.4-1.pgdg120+1) on x86_64-pc-linux-gnu"),
+            &[],
+        )
+        .as_deref(),
+        Some("PostgreSQL 16.4")
+    );
+
+    // 2. PL/SQL block terminator preservation vs standard SQL stripping
+    assert!(is_plsql_block("BEGIN NULL; END;"));
+    assert_eq!(strip_terminator("  BEGIN NULL; END;  "), "BEGIN NULL; END;");
+    assert!(is_plsql_block("DECLARE v_n NUMBER := 1; BEGIN v_n := v_n + 1; END;"));
+    assert_eq!(
+        strip_terminator("CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; END p;"),
+        "CREATE OR REPLACE PROCEDURE p IS BEGIN NULL; END p;"
+    );
+    assert!(!is_plsql_block("BEGIN;"));
+    assert_eq!(strip_terminator("BEGIN;"), "BEGIN");
+    assert!(!is_plsql_block("SELECT 1;"));
+    assert_eq!(strip_terminator("SELECT 1;"), "SELECT 1");
+
+    // 3. 8-byte Oracle DATE payload on OID 1082 + custom OID detection
+    // PG epoch 2000-01-01 + 1 day + 3h 4m 5s = 86400 + 11045 = 97445s = 97_445_000_000 usec
+    let usec: i64 = 97_445_000_000;
+    assert_eq!(
+        decode_pg_binary(&tokio_postgres::types::Type::DATE, &usec.to_be_bytes()),
+        Value::Text("2000-01-02 03:04:05".into())
+    );
+    assert!(is_known_binary_type(&tokio_postgres::types::Type::INT4));
+    let custom_ty = tokio_postgres::types::Type::new(
+        "oradate".into(),
+        90001,
+        tokio_postgres::types::Kind::Simple,
+        "oracle".into(),
+    );
+    assert!(!is_known_binary_type(&custom_ty));
+    let raw_ty = tokio_postgres::types::Type::new(
+        "raw".into(),
+        90002,
+        tokio_postgres::types::Kind::Simple,
+        "oracle".into(),
+    );
+    assert_eq!(decode_pg_binary(&raw_ty, &[0xca, 0xfe]), Value::Bytes(vec![0xca, 0xfe]));
+}
+
+#[test]
+fn mock_polardb_o_probe_custom_oid_fallback_plsql_and_degraded_metadata() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let saw_plsql_semicolon = Arc::new(AtomicBool::new(false));
+    let saw_plsql_semicolon_srv = Arc::clone(&saw_plsql_semicolon);
+    let saw_text_fallback = Arc::new(AtomicBool::new(false));
+    let saw_text_fallback_srv = Arc::clone(&saw_text_fallback);
+
+    let port = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (proto, _) = read_startup_packet(&mut sock).await.unwrap();
+            assert_eq!(proto, 196608);
+            write_startup_ok(&mut sock).await;
+
+            let mut stmts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            let mut active_sql = String::new();
+            let mut saw_parse = false;
+            let mut saw_describe = false;
+            let mut saw_bind = false;
+            let mut saw_execute = false;
+            loop {
+                let mut hdr = [0u8; 5];
+                if sock.read_exact(&mut hdr).await.is_err() {
+                    return;
+                }
+                let tag = hdr[0];
+                let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if !body.is_empty() && sock.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                match tag {
+                    b'X' => return,
+                    b'Q' => {
+                        let sql = std::str::from_utf8(&body).unwrap_or("").trim_end_matches('\0').trim();
+                        let mut resp = Vec::new();
+                        if sql.contains("CUSTOM_OID_QUERY") {
+                            saw_text_fallback_srv.store(true, Ordering::SeqCst);
+                            resp.extend_from_slice(&pg_row_description(&[("created_at", 90001, 0)]));
+                            resp.extend_from_slice(&pg_data_row(&[Some(b"2026-12-29 13:50:00")]));
+                            resp.extend_from_slice(&pg_command_complete("SELECT 1"));
+                        } else if sql.starts_with("BEGIN") && sql.contains("NULL;") {
+                            if sql.ends_with("END;") {
+                                saw_plsql_semicolon_srv.store(true, Ordering::SeqCst);
+                            }
+                            resp.extend_from_slice(&pg_command_complete("DO"));
+                        } else {
+                            resp.extend_from_slice(&pg_command_complete("OK"));
+                        }
+                        resp.extend_from_slice(&pg_ready(b'I'));
+                        let _ = sock.write_all(&resp).await;
+                        let _ = sock.flush().await;
+                    }
+                    b'P' => {
+                        let z1 = body.iter().position(|&b| b == 0).unwrap_or(0);
+                        let stmt_name = std::str::from_utf8(&body[..z1]).unwrap_or("").to_owned();
+                        let rest = &body[z1 + 1..];
+                        let z2 = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                        let sql = std::str::from_utf8(&rest[..z2]).unwrap_or("").to_owned();
+                        stmts.insert(stmt_name, sql.clone());
+                        active_sql = sql;
+                        saw_parse = true;
+                    }
+                    b'D' => {
+                        saw_describe = true;
+                    }
+                    b'B' => {
+                        // Bind: portal\0stmt_name\0...
+                        let z1 = body.iter().position(|&b| b == 0).unwrap_or(0);
+                        let rest = &body[z1 + 1..];
+                        let z2 = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                        let stmt_name = std::str::from_utf8(&rest[..z2]).unwrap_or("");
+                        if let Some(s) = stmts.get(stmt_name) {
+                            active_sql = s.clone();
+                        }
+                        saw_bind = true;
+                    }
+                    b'E' => {
+                        saw_execute = true;
+                    }
+                    b'S' => {
+                        let sql = active_sql.trim();
+                        let mut resp = Vec::new();
+                        let emit_preamble = |resp: &mut Vec<u8>, param_oids: &[u32], cols: &[(&str, u32, i16)]| {
+                            if saw_parse {
+                                resp.extend_from_slice(&pg_msg(b'1', &[]));
+                            }
+                            if saw_bind {
+                                resp.extend_from_slice(&pg_msg(b'2', &[]));
+                            }
+                            if saw_describe {
+                                let mut pd = Vec::new();
+                                pd.extend_from_slice(&(param_oids.len() as u16).to_be_bytes());
+                                for &oid in param_oids {
+                                    pd.extend_from_slice(&oid.to_be_bytes());
+                                }
+                                resp.extend_from_slice(&pg_msg(b't', &pd));
+                                resp.extend_from_slice(&pg_row_description(cols));
+                            }
+                        };
+
+                        if sql.eq_ignore_ascii_case("SELECT version()") {
+                            emit_preamble(&mut resp, &[], &[("version", 25, 1)]);
+                            if saw_execute {
+                                resp.extend_from_slice(&pg_data_row(&[Some(
+                                    b"PostgreSQL 15.17 (PolarDB 15.17.5.0 build 2026) on x86_64-pc-linux-gnu",
+                                )]));
+                                resp.extend_from_slice(&pg_command_complete("SELECT 1"));
+                            }
+                        } else if sql.contains("FROM pg_settings") {
+                            emit_preamble(&mut resp, &[], &[("name", 25, 1), ("setting", 25, 1)]);
+                            if saw_execute {
+                                resp.extend_from_slice(&pg_data_row(&[
+                                    Some(b"polar_comp_oracle_mode"),
+                                    Some(b"on"),
+                                ]));
+                                resp.extend_from_slice(&pg_data_row(&[
+                                    Some(b"polar_version"),
+                                    Some(b"15.17.5.0"),
+                                ]));
+                                resp.extend_from_slice(&pg_command_complete("SELECT 2"));
+                            }
+                        } else if sql.contains("pg_catalog.pg_type") {
+                            // Answer tokio-postgres's internal custom OID type lookup for OID 90001
+                            let cols = [
+                                ("typname", 25, 1),
+                                ("typtype", 18, 1),
+                                ("typelem", 26, 1),
+                                ("rngsubtype", 26, 1),
+                                ("typbasetype", 26, 1),
+                                ("nspname", 25, 1),
+                                ("typrelid", 26, 1),
+                            ];
+                            emit_preamble(&mut resp, &[26], &cols);
+                            if saw_execute {
+                                resp.extend_from_slice(&pg_data_row(&[
+                                    Some(b"oradate"),
+                                    Some(b"b"),
+                                    Some(&0u32.to_be_bytes()),
+                                    None,
+                                    Some(&0u32.to_be_bytes()),
+                                    Some(b"oracle"),
+                                    Some(&0u32.to_be_bytes()),
+                                ]));
+                                resp.extend_from_slice(&pg_command_complete("SELECT 1"));
+                            }
+                        } else if sql.contains("CUSTOM_OID_QUERY") {
+                            emit_preamble(&mut resp, &[], &[("created_at", 90001, 1)]);
+                            if saw_execute {
+                                // Opaque proprietary binary bytes (would look like \x01020304 without text fallback)
+                                resp.extend_from_slice(&pg_data_row(&[Some(&[0x01, 0x02, 0x03, 0x04])]));
+                                resp.extend_from_slice(&pg_command_complete("SELECT 1"));
+                            }
+                        } else if sql.contains("ERR_WITH_WHERE") {
+                            let mut err_body = Vec::new();
+                            err_body.extend_from_slice(b"SERROR\0C42601\0Msyntax error at or near \"FROM\"\0");
+                            err_body.extend_from_slice(b"WPL/SQL function demo_fn() line 3\0P14\0\0");
+                            resp.extend_from_slice(&pg_msg(b'E', &err_body));
+                        } else if sql.contains("pg_total_relation_size")
+                            || sql.contains("FROM pg_index")
+                            || sql.contains("FROM pg_constraint")
+                            || sql.contains("FROM pg_trigger")
+                        {
+                            resp.extend_from_slice(&pg_error_response(
+                                "42883",
+                                "function pg_total_relation_size(oid) does not exist",
+                                None,
+                                None,
+                            ));
+                        } else if sql.contains("SELECT c.oid, c.relkind::text") {
+                            emit_preamble(&mut resp, &[25, 25], &[("oid", 26, 1), ("relkind", 25, 1)]);
+                            if saw_execute {
+                                resp.extend_from_slice(&pg_data_row(&[
+                                    Some(&777u32.to_be_bytes()),
+                                    Some(b"r"),
+                                ]));
+                                resp.extend_from_slice(&pg_command_complete("SELECT 1"));
+                            }
+                        } else if sql.contains("ARRAY_AGG") {
+                            resp.extend_from_slice(&pg_error_response(
+                                "0A000",
+                                "FILTER clause is not supported",
+                                None,
+                                None,
+                            ));
+                        } else if sql.contains("WHEN 'S' THEN 'SEQUENCE'") {
+                            emit_preamble(&mut resp, &[25], &[("kind", 25, 1), ("relname", 25, 1)]);
+                            if saw_execute {
+                                resp.extend_from_slice(&pg_data_row(&[Some(b"TABLE"), Some(b"orders")]));
+                                resp.extend_from_slice(&pg_command_complete("SELECT 1"));
+                            }
+                        } else {
+                            emit_preamble(&mut resp, &[], &[("v", 23, 1)]);
+                            if saw_execute {
+                                resp.extend_from_slice(&pg_command_complete("SELECT 0"));
+                            }
+                        }
+                        resp.extend_from_slice(&pg_ready(b'I'));
+                        let _ = sock.write_all(&resp).await;
+                        let _ = sock.flush().await;
+                        saw_parse = false;
+                        saw_describe = false;
+                        saw_bind = false;
+                        saw_execute = false;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        port
+    });
+
+    let driver = PostgresDriver::new();
+    let conn = block_on(driver.connect(pg_cfg(port, Some(SslMode::Disable)), None)).unwrap();
+    assert_eq!(
+        conn.server_version.as_deref(),
+        Some("PolarDB-O 15.17.5.0 (Oracle 兼容 · PG 15.17)")
+    );
+
+    // 1. Custom OID read query automatically falls back to server text formatting while keeping column type name
+    let custom_res = block_on(driver.execute_query(
+        &conn.id,
+        QueryRequest {
+            query_id: QueryId("q-custom-oid".into()),
+            sql: "SELECT created_at FROM CUSTOM_OID_QUERY".into(),
+            max_rows: 100,
+            allow_mutation: false,
+        },
+    ))
+    .unwrap();
+    assert!(saw_text_fallback.load(Ordering::SeqCst));
+    assert_eq!(custom_res.columns[0].data_type, "oradate");
+    assert_eq!(custom_res.rows[0].0[0], Value::Text("2026-12-29 13:50:00".into()));
+
+    // 2. PL/SQL block preserves trailing semicolon
+    block_on(driver.execute_query(
+        &conn.id,
+        QueryRequest {
+            query_id: QueryId("q-plsql".into()),
+            sql: "BEGIN NULL; END;".into(),
+            max_rows: 100,
+            allow_mutation: true,
+        },
+    ))
+    .unwrap();
+    assert!(saw_plsql_semicolon.load(Ordering::SeqCst));
+
+    // 3. Error diagnostics include WHERE, POSITION, server banner, and SQLSTATE
+    let err = block_on(driver.execute_query(
+        &conn.id,
+        QueryRequest {
+            query_id: QueryId("q-err".into()),
+            sql: "SELECT ERR_WITH_WHERE".into(),
+            max_rows: 100,
+            allow_mutation: false,
+        },
+    ))
+    .unwrap_err();
+    match err {
+        DatabaseError::Query { message, sql_state } => {
+            assert_eq!(sql_state.as_deref(), Some("42601"));
+            assert!(message.contains("WHERE: PL/SQL function demo_fn() line 3"), "got: {message}");
+            assert!(message.contains("POSITION: 14"), "got: {message}");
+            assert!(
+                message.contains("server: PolarDB-O 15.17.5.0 (Oracle 兼容 · PG 15.17)"),
+                "got: {message}"
+            );
+            assert!(message.contains("SQLSTATE: 42601"), "got: {message}");
+        }
+        other => panic!("expected Query error, got {other:?}"),
+    }
+
+    // 4. describe_details degrades cleanly when optional catalog functions are missing
+    let details = block_on(driver.describe_details(&conn.id, "public", "orders")).unwrap();
+    assert!(details.indexes.is_empty());
+    assert!(details.constraints.is_empty());
+    assert!(details.triggers.is_empty());
+
+    // 5. list_objects degrades cleanly when ARRAY_AGG ... FILTER is unsupported
+    let objs = block_on(driver.list_objects(&conn.id, "public")).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!((objs[0].kind.as_str(), objs[0].name.as_str()), ("TABLE", "orders"));
+
     block_on(driver.disconnect(&conn.id)).unwrap();
     rt.shutdown_background();
 }

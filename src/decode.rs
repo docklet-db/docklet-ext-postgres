@@ -68,6 +68,11 @@ pub fn decode_pg_text(raw: Option<&str>, type_name: &str) -> Value {
             .map(Value::Float)
             .unwrap_or_else(|| Value::Text(s.into())),
         "bytea" => Value::Bytes(decode_pg_bytea(s)),
+        t if matches!(t.to_ascii_lowercase().as_str(), "blob" | "raw" | "longraw")
+            && s.starts_with("\\x") =>
+        {
+            Value::Bytes(decode_pg_bytea(s))
+        }
         _ => Value::Text(s.into()),
     }
 }
@@ -236,6 +241,11 @@ fn format_time_usec(usec: i64) -> String {
 }
 
 fn decode_date(raw: &[u8]) -> Option<String> {
+    // Some Oracle-compatible PostgreSQL derivatives (e.g. PolarDB-O) store Oracle DATE
+    // with time components as an 8-byte microsecond timestamp even under DATE OID.
+    if raw.len() == 8 {
+        return decode_timestamp(raw, false);
+    }
     let days = read_i32(raw)?;
     if days == i32::MAX {
         return Some("infinity".into());
@@ -546,6 +556,70 @@ fn decode_fallback_bytes(raw: &[u8]) -> Value {
     Value::Text(hex_encode(raw))
 }
 
+/// Returns `true` when `decode_pg_binary` knows how to decode `ty`'s binary wire format
+/// without falling back to raw bytes/hex. Custom vendor OIDs (e.g. PolarDB-O, KingbaseES,
+/// openGauss, PostGIS, pgvector) return `false` so read queries can fall back to server-side
+/// text formatting (`typoutput`).
+pub fn is_known_binary_type(ty: &Type) -> bool {
+    match ty.kind() {
+        Kind::Domain(inner) => return is_known_binary_type(inner),
+        Kind::Enum(_) => return true,
+        Kind::Array(elem) => return is_known_binary_type(elem),
+        Kind::Range(sub) => return is_known_binary_type(sub),
+        Kind::Simple => {}
+        _ => return false,
+    }
+    matches!(
+        *ty,
+        Type::BOOL
+            | Type::INT2
+            | Type::INT4
+            | Type::INT8
+            | Type::OID
+            | Type::XID
+            | Type::CID
+            | Type::REGPROC
+            | Type::REGPROCEDURE
+            | Type::REGOPER
+            | Type::REGOPERATOR
+            | Type::REGCLASS
+            | Type::REGTYPE
+            | Type::REGCONFIG
+            | Type::REGDICTIONARY
+            | Type::REGNAMESPACE
+            | Type::REGROLE
+            | Type::FLOAT4
+            | Type::FLOAT8
+            | Type::BYTEA
+            | Type::CHAR
+            | Type::TEXT
+            | Type::VARCHAR
+            | Type::BPCHAR
+            | Type::NAME
+            | Type::UNKNOWN
+            | Type::XML
+            | Type::JSON
+            | Type::CSTRING
+            | Type::JSONB
+            | Type::UUID
+            | Type::NUMERIC
+            | Type::DATE
+            | Type::TIME
+            | Type::TIMETZ
+            | Type::TIMESTAMP
+            | Type::TIMESTAMPTZ
+            | Type::INTERVAL
+            | Type::INET
+            | Type::CIDR
+            | Type::MACADDR
+            | Type::MACADDR8
+            | Type::BIT
+            | Type::VARBIT
+            | Type::MONEY
+            | Type::POINT
+    )
+}
+
 /// Decodes a PostgreSQL binary wire-format cell into a Docklet [`Value`].
 pub fn decode_pg_binary(ty: &Type, raw: &[u8]) -> Value {
     match ty.kind() {
@@ -640,6 +714,9 @@ pub fn decode_pg_binary(ty: &Type, raw: &[u8]) -> Value {
             let x = f64::from_be_bytes(raw[0..8].try_into().unwrap());
             let y = f64::from_be_bytes(raw[8..16].try_into().unwrap());
             Value::Text(format!("({x},{y})"))
+        }
+        _ if matches!(ty.name().to_ascii_lowercase().as_str(), "blob" | "raw" | "longraw" | "bfile") => {
+            Value::Bytes(raw.to_vec())
         }
         _ => decode_fallback_bytes(raw),
     }

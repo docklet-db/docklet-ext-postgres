@@ -1,6 +1,6 @@
 [package]
 name = "docklet-ext-postgres"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 rust-version = "1.85"
 description = "PostgreSQL driver for Docklet"

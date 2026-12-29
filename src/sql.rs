@@ -6,8 +6,241 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-pub(crate) fn strip_terminator(sql: &str) -> &str {
-    sql.strip_prefix('\u{FEFF}').unwrap_or(sql).trim().trim_end_matches(';').trim()
+/// Returns `true` when `sql` is a PL/SQL-style procedural block (e.g. PolarDB-O / openGauss /
+/// KingbaseES Oracle-compatibility blocks like `BEGIN ... END;`, `DECLARE ... END;`, or
+/// `CREATE [OR REPLACE] PACKAGE|PROCEDURE|FUNCTION|TRIGGER|TYPE ... END;`) where stripping the
+/// trailing `;` would cause a syntax error on the server.
+pub fn is_plsql_block(sql: &str) -> bool {
+    let (tokens, _) = scan_pg_tokens(sql);
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter_map(|t| match t {
+            PgToken::Word(w) => Some(w.as_str()),
+            PgToken::Sep => None,
+        })
+        .collect();
+    if words.is_empty() {
+        return false;
+    }
+    match words[0] {
+        "DECLARE" => true,
+        "BEGIN" => transaction_control(sql).is_none() && words.len() > 1,
+        "CREATE" => {
+            let mut i = 1;
+            if words.get(i) == Some(&"OR") && words.get(i + 1) == Some(&"REPLACE") {
+                i += 2;
+            }
+            while matches!(
+                words.get(i).copied(),
+                Some("EDITIONABLE" | "NONEDITIONABLE" | "FORCE" | "DEFINER")
+            ) {
+                i += 1;
+            }
+            let is_unit = matches!(
+                words.get(i).copied(),
+                Some("PACKAGE" | "PROCEDURE" | "FUNCTION" | "TRIGGER" | "TYPE")
+            );
+            if !is_unit {
+                return false;
+            }
+            // Match `... END` or `... END <unit_name>` (Oracle/PolarDB-O PL/SQL syntax).
+            matches!(words.last().copied(), Some("END"))
+                || (words.len() >= 2 && words[words.len() - 2] == "END")
+        }
+        _ => false,
+    }
+}
+
+pub fn strip_terminator(sql: &str) -> &str {
+    let trimmed = sql.strip_prefix('\u{FEFF}').unwrap_or(sql).trim();
+    if is_plsql_block(trimmed) {
+        return trimmed;
+    }
+    trimmed.trim_end_matches(';').trim()
+}
+
+fn first_version_token(s: &str) -> Option<&str> {
+    s.split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ')' | ';'))
+        .find(|tok| !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn extract_product_after(banner: &str, needle: &str) -> Option<String> {
+    let lower = banner.to_ascii_lowercase();
+    let idx = lower.find(&needle.to_ascii_lowercase())?;
+    let rest = banner[idx + needle.len()..].trim_start_matches(|c: char| c == ' ' || c == '-' || c == ':');
+    let ver = first_version_token(rest)?;
+    Some(ver.to_owned())
+}
+
+/// Formats a concise, informative server version label from PG `ParameterStatus`, `SELECT version()`,
+/// and compatibility settings (`polar_comp_oracle_mode`, `polar_version`, `sql_compatibility`, `database_mode`).
+pub fn format_pg_server_version(
+    param_version: Option<&str>,
+    banner: Option<&str>,
+    compat_settings: &[(String, String)],
+) -> Option<String> {
+    let setting = |key: &str| -> Option<&str> {
+        compat_settings
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+    };
+
+    let banner = banner.map(str::trim).filter(|s| !s.is_empty());
+    let param = param_version.map(str::trim).filter(|s| !s.is_empty());
+
+    let pg_ver = banner
+        .and_then(|b| extract_product_after(b, "PostgreSQL"))
+        .or_else(|| param.map(str::to_owned));
+
+    let oracle_mode = setting("polar_comp_oracle_mode")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"))
+        || setting("ora_compatible")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "1"))
+        || setting("database_mode").is_some_and(|v| v.eq_ignore_ascii_case("oracle"));
+
+    let sql_compat = setting("sql_compatibility").filter(|v| !v.eq_ignore_ascii_case("PG"));
+    let db_mode = setting("database_mode").filter(|v| !v.eq_ignore_ascii_case("pg"));
+
+    let compat_tag = if oracle_mode {
+        Some("Oracle 兼容".to_owned())
+    } else if let Some(m) = db_mode {
+        Some(format!("兼容模式: {m}"))
+    } else if let Some(c) = sql_compat {
+        if c.eq_ignore_ascii_case("A") {
+            Some("Oracle 兼容 (A)".to_owned())
+        } else {
+            Some(format!("兼容模式: {c}"))
+        }
+    } else {
+        None
+    };
+
+    if let Some(b) = banner {
+        let lower = b.to_ascii_lowercase();
+
+        // 1. PolarDB-PG / PolarDB-O
+        if lower.contains("polardb") || setting("polar_version").is_some() || setting("polar_comp_oracle_mode").is_some() {
+            let polar_ver = setting("polar_version")
+                .map(str::to_owned)
+                .or_else(|| extract_product_after(b, "PolarDB"));
+            let is_o = oracle_mode || lower.contains("polardb-o") || lower.contains("oracle");
+            let name = if is_o { "PolarDB-O" } else { "PolarDB-PG" };
+            let mut out = match polar_ver {
+                Some(v) => format!("{name} {v}"),
+                None => name.to_owned(),
+            };
+            let mut meta = Vec::new();
+            if is_o {
+                meta.push("Oracle 兼容".to_owned());
+            }
+            if let Some(pv) = pg_ver.as_deref() {
+                meta.push(format!("PG {pv}"));
+            }
+            if !meta.is_empty() {
+                out.push_str(&format!(" ({})", meta.join(" · ")));
+            }
+            return Some(out);
+        }
+
+        // 2. CockroachDB
+        if lower.contains("cockroachdb") {
+            let head = b.split(" (").next().unwrap_or(b).trim();
+            return Some(head.to_owned());
+        }
+
+        // 3. openGauss / GaussDB / MogDB / Vastbase
+        for prod in ["openGauss", "GaussDB", "MogDB", "Vastbase"] {
+            if lower.contains(&prod.to_ascii_lowercase()) {
+                let ver = extract_product_after(b, prod);
+                let mut out = match ver {
+                    Some(v) => format!("{prod} {v}"),
+                    None => prod.to_owned(),
+                };
+                if let Some(tag) = compat_tag {
+                    out.push_str(&format!(" ({tag})"));
+                }
+                return Some(out);
+            }
+        }
+
+        // 4. KingbaseES
+        if lower.contains("kingbasees") {
+            let ver = extract_product_after(b, "KingbaseES");
+            let mut out = match ver {
+                Some(v) => format!("KingbaseES {v}"),
+                None => "KingbaseES".to_owned(),
+            };
+            if let Some(tag) = compat_tag {
+                out.push_str(&format!(" ({tag})"));
+            }
+            return Some(out);
+        }
+
+        // 5. Greenplum / YugabyteDB
+        if lower.contains("greenplum") {
+            let ver = extract_product_after(b, "Greenplum Database")
+                .or_else(|| extract_product_after(b, "Greenplum"));
+            let mut out = match ver {
+                Some(v) => format!("Greenplum {v}"),
+                None => "Greenplum".to_owned(),
+            };
+            if let Some(pv) = pg_ver.as_deref() {
+                out.push_str(&format!(" (PG {pv})"));
+            }
+            return Some(out);
+        }
+        if lower.contains("yugabyte") || lower.contains("-yb-") {
+            let ver = extract_product_after(b, "YB-")
+                .or_else(|| extract_product_after(b, "YugabyteDB"));
+            let mut out = match ver {
+                Some(v) => format!("YugabyteDB {v}"),
+                None => "YugabyteDB".to_owned(),
+            };
+            if let Some(pv) = pg_ver.as_deref() {
+                out.push_str(&format!(" (PG {pv})"));
+            }
+            return Some(out);
+        }
+
+        // 6. Standard PostgreSQL banner
+        if lower.starts_with("postgresql ") {
+            let mut out = match pg_ver {
+                Some(v) => format!("PostgreSQL {v}"),
+                None => b.split(" on ").next().unwrap_or(b).trim().to_owned(),
+            };
+            if let Some(tag) = compat_tag {
+                out.push_str(&format!(" ({tag})"));
+            }
+            return Some(out);
+        }
+
+        // 7. Unknown PG-protocol derivative: keep concise first clause of banner.
+        let head = b
+            .split(" on ")
+            .next()
+            .unwrap_or(b)
+            .split(", compiled")
+            .next()
+            .unwrap_or(b)
+            .trim();
+        if !head.is_empty() {
+            let mut out: String = head.chars().take(96).collect();
+            if let Some(tag) = compat_tag {
+                out.push_str(&format!(" ({tag})"));
+            }
+            return Some(out);
+        }
+    }
+
+    param.map(|v| {
+        let mut out = format!("PostgreSQL {v}");
+        if let Some(tag) = compat_tag {
+            out.push_str(&format!(" ({tag})"));
+        }
+        out
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

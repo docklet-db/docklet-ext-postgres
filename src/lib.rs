@@ -28,15 +28,15 @@ use tokio::task::AbortHandle;
 use tokio_postgres::types::{FromSql, ToSql, Type};
 use tokio_postgres::{CancelToken, Client, Config, NoTls, Row, SimpleQueryMessage};
 
-pub use decode::{decode_pg_binary, decode_pg_bytea, decode_pg_text};
+pub use decode::{decode_pg_binary, decode_pg_bytea, decode_pg_text, is_known_binary_type};
 pub use sql::{
     decode_pg_trigger_type, format_pg_column_ddl, format_pg_column_default, format_pg_sequence_ddl,
-    is_empty_sql, is_read_sql, parse_pg_index_col, quote_ident, strip_check_condition,
-    transaction_control,
+    format_pg_server_version, is_empty_sql, is_plsql_block, is_read_sql, parse_pg_index_col,
+    quote_ident, strip_check_condition, strip_terminator, transaction_control,
 };
 
 use decode::PgCell;
-use sql::{strip_terminator, uses_extended_query};
+use sql::uses_extended_query;
 use tls::build_rustls_connector;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,6 +86,20 @@ fn format_db_error(db: &tokio_postgres::error::DbError) -> String {
     if let Some(hint) = db.hint().filter(|h| !h.trim().is_empty()) {
         out.push_str("\nHINT: ");
         out.push_str(hint);
+    }
+    if let Some(where_) = db.where_().filter(|w| !w.trim().is_empty()) {
+        out.push_str("\nWHERE: ");
+        out.push_str(where_);
+    }
+    if let Some(pos) = db.position() {
+        match pos {
+            tokio_postgres::error::ErrorPosition::Original(p) => {
+                out.push_str(&format!("\nPOSITION: {p}"));
+            }
+            tokio_postgres::error::ErrorPosition::Internal { position, query } => {
+                out.push_str(&format!("\nINTERNAL POSITION: {position} ({query})"));
+            }
+        }
     }
     out
 }
@@ -142,25 +156,102 @@ fn connect_error(err: tokio_postgres::Error) -> DatabaseError {
     DatabaseError::ConnectionFailed { message }
 }
 
-fn query_error(err: tokio_postgres::Error) -> DatabaseError {
+fn query_error_with_context(
+    err: tokio_postgres::Error,
+    server: Option<&str>,
+    op: Option<&str>,
+) -> DatabaseError {
     let sql_state = err.as_db_error().map(|db| db.code().code().to_owned());
-    let message = err
+    let mut message = err
         .as_db_error()
         .map(format_db_error)
         .unwrap_or_else(|| format_error_chain(&err));
+    let mut ctx_parts: Vec<String> = Vec::new();
+    if let Some(srv) = server.filter(|s| !s.trim().is_empty()) {
+        ctx_parts.push(format!("server: {srv}"));
+    }
+    if let Some(code) = sql_state.as_deref() {
+        ctx_parts.push(format!("SQLSTATE: {code}"));
+    }
+    if let Some(op_name) = op.filter(|s| !s.trim().is_empty()) {
+        ctx_parts.push(format!("op: {op_name}"));
+    }
+    if !ctx_parts.is_empty() {
+        message.push_str(&format!("\n[{}]", ctx_parts.join(" | ")));
+    }
     DatabaseError::Query { message, sql_state }
 }
 
-fn map_cancel_or_query(err: tokio_postgres::Error, qid: &QueryId) -> DatabaseError {
+fn query_error(err: tokio_postgres::Error) -> DatabaseError {
+    query_error_with_context(err, None, None)
+}
+
+fn map_cancel_or_query(
+    err: tokio_postgres::Error,
+    qid: &QueryId,
+    server: Option<&str>,
+) -> DatabaseError {
     if err.as_db_error().is_some_and(|db| db.code().code() == "57014") {
         DatabaseError::Cancelled { query: qid.clone() }
     } else {
-        query_error(err)
+        query_error_with_context(err, server, None)
     }
 }
 
 fn is_sqlstate(err: &tokio_postgres::Error, code: &str) -> bool {
     err.as_db_error().is_some_and(|db| db.code().code() == code)
+}
+
+/// True when a catalog/metadata query failed because the server is a PG-compatible derivative
+/// (e.g. PolarDB-O, openGauss, KingbaseES, CockroachDB, Greenplum) or restricted role lacking
+/// an optional PostgreSQL system view, column, or function.
+fn is_compat_degradable_error(err: &tokio_postgres::Error) -> bool {
+    err.as_db_error().is_some_and(|db| {
+        matches!(
+            db.code().code(),
+            "0A000" | "42501" | "42601" | "42703" | "42883" | "42P01"
+        )
+    })
+}
+
+async fn query_optional_rows(
+    client: &Client,
+    sql: &str,
+    params: &[(&(dyn ToSql + Sync), Type)],
+    in_tx: bool,
+    server: Option<&str>,
+    op: &str,
+) -> Result<Option<Vec<Row>>, DatabaseError> {
+    if in_tx {
+        client
+            .batch_execute("SAVEPOINT _docklet_opt")
+            .await
+            .map_err(|e| query_error_with_context(e, server, Some(op)))?;
+    }
+    match client.query_typed(sql, params).await {
+        Ok(rows) => {
+            if in_tx {
+                let _ = client.batch_execute("RELEASE SAVEPOINT _docklet_opt").await;
+            }
+            Ok(Some(rows))
+        }
+        Err(err) if is_compat_degradable_error(&err) => {
+            if in_tx {
+                let _ = client
+                    .batch_execute("ROLLBACK TO SAVEPOINT _docklet_opt; RELEASE SAVEPOINT _docklet_opt")
+                    .await;
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            if in_tx {
+                let _ = client
+                    .batch_execute("ROLLBACK TO SAVEPOINT _docklet_opt; RELEASE SAVEPOINT _docklet_opt")
+                    .await;
+            }
+            Err(query_error_with_context(err, server, Some(op)))
+        }
+    }
 }
 
 fn delete_action(code: i8) -> &'static str {
@@ -182,6 +273,37 @@ struct Session {
     auto_commit: AtomicBool,
     in_tx: AtomicBool,
     active: Mutex<(Option<QueryId>, HashSet<QueryId>)>,
+}
+
+/// Best-effort server identity probe using unnamed extended queries (zero named prepared
+/// statements, safe for PgBouncer/PolarProxy). Captures the real product banner (`SELECT version()`)
+/// and any compatibility mode (`polar_comp_oracle_mode`, `polar_version`, `sql_compatibility`,
+/// `database_mode`, `ora_compatible`) without ever failing the connection if unsupported.
+async fn probe_server_version(client: &Client, param_version: Option<&str>) -> Option<String> {
+    let mut banner: Option<String> = None;
+    if let Ok(Some(row)) = client.query_typed_opt("SELECT version()", &[]).await
+        && let Ok(Some(val)) = row.try_get::<_, Option<String>>(0)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            banner = Some(trimmed.to_owned());
+        }
+    }
+
+    let mut compat_settings: Vec<(String, String)> = Vec::new();
+    if banner.is_some() {
+        const COMPAT_SQL: &str = "SELECT name, setting FROM pg_settings \
+            WHERE name IN ('polar_comp_oracle_mode', 'polar_version', 'sql_compatibility', 'database_mode', 'ora_compatible')";
+        if let Ok(rows) = client.query_typed(COMPAT_SQL, &[]).await {
+            for row in rows {
+                if let (Ok(k), Ok(v)) = (row.try_get::<_, String>(0), row.try_get::<_, String>(1)) {
+                    compat_settings.push((k, v));
+                }
+            }
+        }
+    }
+
+    format_pg_server_version(param_version, banner.as_deref(), &compat_settings)
 }
 
 impl Session {
@@ -213,11 +335,11 @@ impl Session {
             cfg.password(pw);
         }
 
-        let (client, server_version, conn_abort, effective_ssl_mode) = match ssl_mode {
+        let (client, param_version, conn_abort, effective_ssl_mode) = match ssl_mode {
             SslMode::Disable => {
                 cfg.ssl_mode(tokio_postgres::config::SslMode::Disable);
                 let (client, conn) = cfg.connect(NoTls).await.map_err(connect_error)?;
-                let ver = conn.parameter("server_version").map(|v| format!("PostgreSQL {v}"));
+                let ver = conn.parameter("server_version").map(str::to_owned);
                 let abort = tokio::spawn(async move {
                     let _ = conn.await;
                 })
@@ -228,7 +350,7 @@ impl Session {
                 cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
                 let tls = build_rustls_connector()?;
                 let (client, conn) = cfg.connect(tls).await.map_err(connect_error)?;
-                let ver = conn.parameter("server_version").map(|v| format!("PostgreSQL {v}"));
+                let ver = conn.parameter("server_version").map(str::to_owned);
                 let abort = tokio::spawn(async move {
                     let _ = conn.await;
                 })
@@ -240,7 +362,7 @@ impl Session {
                 let tls = build_rustls_connector()?;
                 match cfg.connect(tls).await {
                     Ok((client, conn)) => {
-                        let ver = conn.parameter("server_version").map(|v| format!("PostgreSQL {v}"));
+                        let ver = conn.parameter("server_version").map(str::to_owned);
                         let abort = tokio::spawn(async move {
                             let _ = conn.await;
                         })
@@ -250,7 +372,7 @@ impl Session {
                     Err(err) if should_retry_plaintext_in_prefer(&err) => {
                         cfg.ssl_mode(tokio_postgres::config::SslMode::Disable);
                         let (client, conn) = cfg.connect(NoTls).await.map_err(connect_error)?;
-                        let ver = conn.parameter("server_version").map(|v| format!("PostgreSQL {v}"));
+                        let ver = conn.parameter("server_version").map(str::to_owned);
                         let abort = tokio::spawn(async move {
                             let _ = conn.await;
                         })
@@ -262,15 +384,7 @@ impl Session {
             }
         };
 
-        let server_version = match server_version {
-            Some(v) => Some(v),
-            None => client
-                .query_typed_one("SHOW server_version", &[])
-                .await
-                .ok()
-                .and_then(|r| r.try_get::<_, String>(0).ok())
-                .map(|v| format!("PostgreSQL {v}")),
-        };
+        let server_version = probe_server_version(&client, param_version.as_deref()).await;
         let cancel_token = client.cancel_token();
         Ok(Self {
             client: AsyncMutex::new(client),
@@ -282,6 +396,10 @@ impl Session {
             in_tx: AtomicBool::new(false),
             active: Mutex::new((None, HashSet::new())),
         })
+    }
+
+    fn server_label(&self) -> Option<&str> {
+        self.server_version.as_deref()
     }
 
     async fn cancel_query_remote(&self) -> Result<(), DatabaseError> {
@@ -296,7 +414,10 @@ impl Session {
 
     async fn begin_if_needed(&self, client: &Client) -> Result<(), DatabaseError> {
         if !self.auto_commit.load(Ordering::SeqCst) && !self.in_tx.load(Ordering::SeqCst) {
-            client.batch_execute("BEGIN").await.map_err(query_error)?;
+            client
+                .batch_execute("BEGIN")
+                .await
+                .map_err(|e| query_error_with_context(e, self.server_label(), Some("begin_tx")))?;
             self.in_tx.store(true, Ordering::SeqCst);
         }
         Ok(())
@@ -306,10 +427,11 @@ impl Session {
         if !self.in_tx.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let op = if commit { "commit" } else { "rollback" };
         let res = client
             .batch_execute(if commit { "COMMIT" } else { "ROLLBACK" })
             .await
-            .map_err(query_error);
+            .map_err(|e| query_error_with_context(e, self.server_label(), Some(op)));
         // Always clear `in_tx`: in PostgreSQL even a failed COMMIT (e.g. deferred constraint
         // violation) rolls back and ends the transaction block.
         self.in_tx.store(false, Ordering::SeqCst);
@@ -414,6 +536,8 @@ async fn lookup_relation(
     schema: &str,
     name: &str,
     relkinds_sql: &str,
+    server: Option<&str>,
+    op: &str,
 ) -> Result<Option<(u32, String)>, DatabaseError> {
     let sql = format!(
         "SELECT c.oid, c.relkind::text \
@@ -423,7 +547,7 @@ async fn lookup_relation(
     let Some(row) = client
         .query_typed_opt(&sql, &[(&schema, Type::TEXT), (&name, Type::TEXT)])
         .await
-        .map_err(query_error)?
+        .map_err(|e| query_error_with_context(e, server, Some(op)))?
     else {
         return Ok(None);
     };
@@ -434,6 +558,8 @@ async fn query_columns_with_fallback(
     client: &Client,
     oid: u32,
     in_tx: bool,
+    server: Option<&str>,
+    op: &str,
 ) -> Result<Vec<Row>, DatabaseError> {
     const SQL_PG12: &str = "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum), \
@@ -458,7 +584,10 @@ async fn query_columns_with_fallback(
     for (idx, sql) in candidates.iter().enumerate() {
         let has_next = idx + 1 < candidates.len();
         if in_tx && has_next {
-            client.batch_execute("SAVEPOINT _docklet_colmeta").await.map_err(query_error)?;
+            client
+                .batch_execute("SAVEPOINT _docklet_colmeta")
+                .await
+                .map_err(|e| query_error_with_context(e, server, Some(op)))?;
         }
         match client.query_typed(sql, &[(&oid, Type::OID)]).await {
             Ok(rows) => {
@@ -481,7 +610,7 @@ async fn query_columns_with_fallback(
                         .batch_execute("ROLLBACK TO SAVEPOINT _docklet_colmeta; RELEASE SAVEPOINT _docklet_colmeta")
                         .await;
                 }
-                return Err(query_error(err));
+                return Err(query_error_with_context(err, server, Some(op)));
             }
         }
     }
@@ -492,8 +621,10 @@ async fn read_columns_meta_by_oid(
     client: &Client,
     oid: u32,
     in_tx: bool,
+    server: Option<&str>,
+    op: &str,
 ) -> Result<Vec<ColumnMeta>, DatabaseError> {
-    let rows = query_columns_with_fallback(client, oid, in_tx).await?;
+    let rows = query_columns_with_fallback(client, oid, in_tx, server, op).await?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         let name: String = col(&r, 0)?;
@@ -592,6 +723,8 @@ async fn list_by_relkind(
     schema: &str,
     relkinds: &str,
     kind: ObjectKind,
+    server: Option<&str>,
+    op: &str,
 ) -> Result<Vec<TableInfo>, DatabaseError> {
     let sql = format!(
         "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -600,7 +733,7 @@ async fn list_by_relkind(
     let rows = client
         .query_typed(&sql, &[(&schema, Type::TEXT)])
         .await
-        .map_err(query_error)?;
+        .map_err(|e| query_error_with_context(e, server, Some(op)))?;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
         out.push(TableInfo { schema: schema.into(), name: col(&r, 0)?, kind });
@@ -625,13 +758,20 @@ fn empty_result(
     }
 }
 
+enum ExtendedOutcome {
+    Done(Vec<QueryColumn>, Vec<QueryRow>, Option<u64>, bool),
+    /// Read query returned at least one custom/unknown OID that cannot be reliably binary-decoded;
+    /// re-run via server-side text protocol (`simple_query_raw`) while preserving real type names.
+    NeedsTextFallback(Vec<String>),
+}
+
 async fn execute_extended_streaming(
     client: &Client,
     sql: &str,
     max_rows: u32,
     is_read: bool,
     query_id: &QueryId,
-) -> Result<(Vec<QueryColumn>, Vec<QueryRow>, Option<u64>, bool), tokio_postgres::Error> {
+) -> Result<ExtendedOutcome, tokio_postgres::Error> {
     let stream = client
         .query_typed_raw(sql, std::iter::empty::<(&(dyn ToSql + Sync), Type)>())
         .await?;
@@ -642,6 +782,10 @@ async fn execute_extended_streaming(
 
     while let Some(row) = stream.try_next().await? {
         if columns.is_empty() && !row.is_empty() {
+            if is_read && row.columns().iter().any(|c| !is_known_binary_type(c.type_())) {
+                let type_names = row.columns().iter().map(|c| c.type_().name().to_owned()).collect();
+                return Ok(ExtendedOutcome::NeedsTextFallback(type_names));
+            }
             columns = row
                 .columns()
                 .iter()
@@ -664,7 +808,7 @@ async fn execute_extended_streaming(
     }
     let rows_affected = if truncated || is_read { None } else { stream.rows_affected() };
     let _ = query_id;
-    Ok((columns, out_rows, rows_affected, truncated))
+    Ok(ExtendedOutcome::Done(columns, out_rows, rows_affected, truncated))
 }
 
 async fn execute_simple_streaming(
@@ -673,27 +817,37 @@ async fn execute_simple_streaming(
     max_rows: u32,
     is_read: bool,
     query_id: &QueryId,
+    server: Option<&str>,
+    type_hints: Option<&[String]>,
 ) -> Result<(Vec<QueryColumn>, Vec<QueryRow>, Option<u64>, bool), DatabaseError> {
     let stream = client
         .simple_query_raw(sql)
         .await
-        .map_err(|e| map_cancel_or_query(e, query_id))?;
+        .map_err(|e| map_cancel_or_query(e, query_id, server))?;
     let mut stream = pin!(stream);
     let mut columns: Vec<QueryColumn> = Vec::new();
     let mut out_rows: Vec<QueryRow> = Vec::with_capacity((max_rows as usize).min(1024));
     let mut rows_affected: Option<u64> = None;
     let mut truncated = false;
 
+    let hint_for = |idx: usize| -> String {
+        type_hints
+            .and_then(|h| h.get(idx))
+            .cloned()
+            .unwrap_or_else(|| "text".into())
+    };
+
     while let Some(msg) = stream
         .try_next()
         .await
-        .map_err(|e| map_cancel_or_query(e, query_id))?
+        .map_err(|e| map_cancel_or_query(e, query_id, server))?
     {
         match msg {
             SimpleQueryMessage::RowDescription(desc) => {
                 columns = desc
                     .iter()
-                    .map(|c| QueryColumn { name: c.name().into(), data_type: "text".into() })
+                    .enumerate()
+                    .map(|(i, c)| QueryColumn { name: c.name().into(), data_type: hint_for(i) })
                     .collect();
                 out_rows.clear();
                 truncated = false;
@@ -704,7 +858,8 @@ async fn execute_simple_streaming(
                     columns = row
                         .columns()
                         .iter()
-                        .map(|c| QueryColumn { name: c.name().into(), data_type: "text".into() })
+                        .enumerate()
+                        .map(|(i, c)| QueryColumn { name: c.name().into(), data_type: hint_for(i) })
                         .collect();
                 }
                 if out_rows.len() as u32 >= max_rows {
@@ -713,7 +868,9 @@ async fn execute_simple_streaming(
                 }
                 let mut cells = Vec::with_capacity(columns.len());
                 for (i, c) in columns.iter().enumerate() {
-                    let raw = row.try_get(i).map_err(query_error)?;
+                    let raw = row
+                        .try_get(i)
+                        .map_err(|e| query_error_with_context(e, server, None))?;
                     cells.push(decode_pg_text(raw, &c.data_type));
                 }
                 out_rows.push(QueryRow(cells));
@@ -812,12 +969,14 @@ impl DatabaseDriver for PostgresDriver {
             let rows = client
                 .query_typed(
                     "SELECT nspname FROM pg_namespace \
-                     WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' \
+                     WHERE nspname NOT LIKE 'pg_%' \
+                       AND nspname NOT IN ('information_schema', 'crdb_internal', 'polar_catalog', \
+                                           'dbe_perf', 'dbe_pldeveloper', 'cstore', 'pkg_service', 'db4ai') \
                      ORDER BY nspname",
                     &[],
                 )
                 .await
-                .map_err(query_error)?;
+                .map_err(|e| query_error_with_context(e, session.server_label(), Some("list_schemas")))?;
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
                 out.push(SchemaInfo { name: col(&r, 0)? });
@@ -836,7 +995,15 @@ impl DatabaseDriver for PostgresDriver {
         let schema = schema.to_owned();
         self.run_on_rt(async move {
             let client = session.client.lock().await;
-            list_by_relkind(&client, &schema, "'r', 'p', 'f'", ObjectKind::Table).await
+            list_by_relkind(
+                &client,
+                &schema,
+                "'r', 'p', 'f'",
+                ObjectKind::Table,
+                session.server_label(),
+                "list_tables",
+            )
+            .await
         })
         .await
     }
@@ -850,7 +1017,15 @@ impl DatabaseDriver for PostgresDriver {
         let schema = schema.to_owned();
         self.run_on_rt(async move {
             let client = session.client.lock().await;
-            list_by_relkind(&client, &schema, "'v', 'm'", ObjectKind::View).await
+            list_by_relkind(
+                &client,
+                &schema,
+                "'v', 'm'",
+                ObjectKind::View,
+                session.server_label(),
+                "list_views",
+            )
+            .await
         })
         .await
     }
@@ -865,14 +1040,28 @@ impl DatabaseDriver for PostgresDriver {
         let (schema, table) = (schema.to_owned(), table.to_owned());
         self.run_on_rt(async move {
             let client = session.client.lock().await;
-            let (oid, rk) = lookup_relation(&client, &schema, &table, "'r', 'p', 'f', 'v', 'm'")
-                .await?
-                .ok_or_else(|| DatabaseError::Query {
-                    message: format!("table or view {schema}.{table} not found"),
-                    sql_state: None,
-                })?;
-            let metas =
-                read_columns_meta_by_oid(&client, oid, session.in_tx.load(Ordering::SeqCst)).await?;
+            let srv = session.server_label();
+            let (oid, rk) = lookup_relation(
+                &client,
+                &schema,
+                &table,
+                "'r', 'p', 'f', 'v', 'm'",
+                srv,
+                "describe_table",
+            )
+            .await?
+            .ok_or_else(|| DatabaseError::Query {
+                message: format!("table or view {schema}.{table} not found"),
+                sql_state: None,
+            })?;
+            let metas = read_columns_meta_by_oid(
+                &client,
+                oid,
+                session.in_tx.load(Ordering::SeqCst),
+                srv,
+                "describe_table",
+            )
+            .await?;
             let columns = metas.into_iter().map(|m| m.info).collect();
             let kind = if rk == "v" || rk == "m" { ObjectKind::View } else { ObjectKind::Table };
             Ok(TableDescription { table: TableInfo { schema, name: table, kind }, columns })
@@ -890,174 +1079,240 @@ impl DatabaseDriver for PostgresDriver {
         let (schema, table) = (schema.to_owned(), table.to_owned());
         self.run_on_rt(async move {
             let client = session.client.lock().await;
-            let m = client
-                .query_typed_opt(
-                    "SELECT c.oid, c.relkind::text, obj_description(c.oid, 'pg_class'), \
-                     c.reltuples::bigint, \
-                     CASE WHEN c.relkind IN ('r', 'p', 'm') THEN pg_total_relation_size(c.oid)::bigint END, \
-                     ts.spcname, c.relpersistence::text, to_char(st.last_analyze, 'YYYY-MM-DD HH24:MI:SS'), \
-                     CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) END \
-                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                     LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace \
-                     LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid \
-                     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')",
-                    &[(&schema, Type::TEXT), (&table, Type::TEXT)],
-                )
-                .await
-                .map_err(query_error)?
-                .ok_or_else(|| DatabaseError::Query {
+            let in_tx = session.in_tx.load(Ordering::SeqCst);
+            let srv = session.server_label();
+
+            // Full relation metadata + stats query; degrades cleanly to minimal pg_class lookup on
+            // PG-compatible derivatives (e.g. CockroachDB, Greenplum, PolarDB-O, openGauss) where
+            // pg_total_relation_size / pg_stat_user_tables / pg_tablespace may be absent.
+            let full_rows = query_optional_rows(
+                &client,
+                "SELECT c.oid, c.relkind::text, obj_description(c.oid, 'pg_class'), \
+                 c.reltuples::bigint, \
+                 CASE WHEN c.relkind IN ('r', 'p', 'm') THEN pg_total_relation_size(c.oid)::bigint END, \
+                 ts.spcname, c.relpersistence::text, to_char(st.last_analyze, 'YYYY-MM-DD HH24:MI:SS'), \
+                 CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) END \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace \
+                 LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid \
+                 WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')",
+                &[(&schema, Type::TEXT), (&table, Type::TEXT)],
+                in_tx,
+                srv,
+                "describe_details",
+            )
+            .await?;
+
+            let (oid, relkind, mut details) = if let Some(rows) = full_rows {
+                let m = rows.into_iter().next().ok_or_else(|| DatabaseError::Query {
                     message: format!("{schema}.{table} 不存在"),
                     sql_state: None,
                 })?;
-            let oid: u32 = col(&m, 0)?;
-            let relkind: String = col(&m, 1)?;
-            let mut details = TableDetails {
-                comment: col(&m, 2)?,
-                view_query: col(&m, 8)?,
-                stats: TableStats {
-                    num_rows: col::<Option<i64>>(&m, 3)?.filter(|n| *n >= 0),
-                    size_bytes: col(&m, 4)?,
-                    tablespace: col(&m, 5)?,
-                    partitioned: relkind == "p",
-                    temporary: col::<Option<String>>(&m, 6)?.as_deref() == Some("t"),
-                    created: None,
-                    last_ddl: None,
-                    last_analyzed: col(&m, 7)?,
-                },
-                ..TableDetails::default()
+                let oid: u32 = col(&m, 0)?;
+                let relkind: String = col(&m, 1)?;
+                let details = TableDetails {
+                    comment: col(&m, 2)?,
+                    view_query: col(&m, 8)?,
+                    stats: TableStats {
+                        num_rows: col::<Option<i64>>(&m, 3)?.filter(|n| *n >= 0),
+                        size_bytes: col(&m, 4)?,
+                        tablespace: col(&m, 5)?,
+                        partitioned: relkind == "p",
+                        temporary: col::<Option<String>>(&m, 6)?.as_deref() == Some("t"),
+                        created: None,
+                        last_ddl: None,
+                        last_analyzed: col(&m, 7)?,
+                    },
+                    ..TableDetails::default()
+                };
+                (oid, relkind, details)
+            } else {
+                let (oid, relkind) = lookup_relation(
+                    &client,
+                    &schema,
+                    &table,
+                    "'r', 'p', 'f', 'v', 'm'",
+                    srv,
+                    "describe_details",
+                )
+                .await?
+                        .ok_or_else(|| DatabaseError::Query {
+                            message: format!("{schema}.{table} 不存在"),
+                            sql_state: None,
+                        })?;
+                let view_query = if relkind == "v" || relkind == "m" {
+                    query_optional_rows(
+                        &client,
+                        "SELECT pg_get_viewdef($1::oid, true)",
+                        &[(&oid, Type::OID)],
+                        in_tx,
+                        srv,
+                        "describe_details.viewdef",
+                    )
+                    .await?
+                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|r| col::<Option<String>>(&r, 0).ok().flatten())
+                } else {
+                    None
+                };
+                let details = TableDetails {
+                    view_query,
+                    stats: TableStats {
+                        partitioned: relkind == "p",
+                        ..TableStats::default()
+                    },
+                    ..TableDetails::default()
+                };
+                (oid, relkind, details)
             };
 
             if relkind != "v" {
-                for r in client
-                    .query_typed(
-                        "SELECT ic.relname, i.indisunique, am.amname, i.indisvalid, con.conname, \
-                         ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true) FROM generate_series(1, i.indnatts) AS k ORDER BY k) \
-                         FROM pg_index i \
-                         JOIN pg_class ic ON ic.oid = i.indexrelid \
-                         JOIN pg_am am ON am.oid = ic.relam \
-                         LEFT JOIN pg_constraint con \
-                           ON con.conindid = i.indexrelid \
-                          AND con.conrelid = i.indrelid \
-                          AND con.contype IN ('p', 'u', 'x') \
-                         WHERE i.indrelid = $1 ORDER BY ic.relname",
-                        &[(&oid, Type::OID)],
-                    )
-                    .await
-                    .map_err(query_error)?
+                if let Some(idx_rows) = query_optional_rows(
+                    &client,
+                    "SELECT ic.relname, i.indisunique, am.amname, i.indisvalid, con.conname, \
+                     ARRAY(SELECT pg_get_indexdef(i.indexrelid, k, true) FROM generate_series(1, i.indnatts) AS k ORDER BY k) \
+                     FROM pg_index i \
+                     JOIN pg_class ic ON ic.oid = i.indexrelid \
+                     JOIN pg_am am ON am.oid = ic.relam \
+                     LEFT JOIN pg_constraint con \
+                       ON con.conindid = i.indexrelid \
+                      AND con.conrelid = i.indrelid \
+                      AND con.contype IN ('p', 'u', 'x') \
+                     WHERE i.indrelid = $1 ORDER BY ic.relname",
+                    &[(&oid, Type::OID)],
+                    in_tx,
+                    srv,
+                    "describe_details.indexes",
+                )
+                .await?
                 {
-                    let key_defs: Vec<String> = col::<Option<Vec<String>>>(&r, 5)?.unwrap_or_default();
-                    details.indexes.push(IndexInfo {
-                        name: col(&r, 0)?,
-                        unique: col(&r, 1)?,
-                        index_type: col::<String>(&r, 2)?.to_ascii_uppercase(),
-                        status: if col::<bool>(&r, 3)? { "VALID" } else { "INVALID" }.into(),
-                        constraint: col(&r, 4)?,
-                        columns: key_defs.iter().map(|d| parse_pg_index_col(d)).collect(),
-                    });
+                    for r in idx_rows {
+                        let key_defs: Vec<String> = col::<Option<Vec<String>>>(&r, 5)?.unwrap_or_default();
+                        details.indexes.push(IndexInfo {
+                            name: col(&r, 0)?,
+                            unique: col(&r, 1)?,
+                            index_type: col::<String>(&r, 2)?.to_ascii_uppercase(),
+                            status: if col::<bool>(&r, 3)? { "VALID" } else { "INVALID" }.into(),
+                            constraint: col(&r, 4)?,
+                            columns: key_defs.iter().map(|d| parse_pg_index_col(d)).collect(),
+                        });
+                    }
                 }
 
-                for r in client
-                    .query_typed(
-                        "SELECT con.conname, con.contype::text, con.convalidated, pg_get_constraintdef(con.oid, true), \
-                         ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum ORDER BY u.ord), \
-                         rn.nspname, rc.relname, \
-                         ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum ORDER BY u.ord), \
-                         con.confdeltype \
-                         FROM pg_constraint con \
-                         LEFT JOIN pg_class rc ON rc.oid = con.confrelid \
-                         LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
-                         WHERE con.conrelid = $1 AND con.contype IN ('p', 'u', 'c', 'f') \
-                         ORDER BY CASE con.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'f' THEN 3 ELSE 4 END, con.conname",
-                        &[(&oid, Type::OID)],
-                    )
-                    .await
-                    .map_err(query_error)?
+                if let Some(con_rows) = query_optional_rows(
+                    &client,
+                    "SELECT con.conname, con.contype::text, con.convalidated, pg_get_constraintdef(con.oid, true), \
+                     ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum ORDER BY u.ord), \
+                     rn.nspname, rc.relname, \
+                     ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum ORDER BY u.ord), \
+                     con.confdeltype \
+                     FROM pg_constraint con \
+                     LEFT JOIN pg_class rc ON rc.oid = con.confrelid \
+                     LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+                     WHERE con.conrelid = $1 AND con.contype IN ('p', 'u', 'c', 'f') \
+                     ORDER BY CASE con.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'f' THEN 3 ELSE 4 END, con.conname",
+                    &[(&oid, Type::OID)],
+                    in_tx,
+                    srv,
+                    "describe_details.constraints",
+                )
+                .await?
                 {
-                    let contype: String = col(&r, 1)?;
-                    let kind = match contype.as_str() {
-                        "p" => ConstraintKind::PrimaryKey,
-                        "u" => ConstraintKind::Unique,
-                        "f" => ConstraintKind::ForeignKey,
-                        _ => ConstraintKind::Check,
-                    };
-                    let condition = if kind == ConstraintKind::Check {
-                        col::<Option<String>>(&r, 3)?.map(|s| strip_check_condition(&s))
-                    } else {
-                        None
-                    };
-                    let references = if kind == ConstraintKind::ForeignKey {
-                        match (col::<Option<String>>(&r, 5)?, col::<Option<String>>(&r, 6)?) {
-                            (Some(ref_schema), Some(ref_table)) => Some(ForeignKeyTarget {
-                                schema: ref_schema,
-                                table: ref_table,
-                                columns: col::<Option<Vec<String>>>(&r, 7)?.unwrap_or_default(),
-                                on_delete: delete_action(col::<Option<i8>>(&r, 8)?.unwrap_or(b' ' as i8))
-                                    .into(),
-                            }),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    details.constraints.push(ConstraintInfo {
-                        name: col(&r, 0)?,
-                        kind,
-                        columns: col::<Option<Vec<String>>>(&r, 4)?.unwrap_or_default(),
-                        enabled: true,
-                        validated: col(&r, 2)?,
-                        generated_name: false,
-                        condition,
-                        references,
-                    });
+                    for r in con_rows {
+                        let contype: String = col(&r, 1)?;
+                        let kind = match contype.as_str() {
+                            "p" => ConstraintKind::PrimaryKey,
+                            "u" => ConstraintKind::Unique,
+                            "f" => ConstraintKind::ForeignKey,
+                            _ => ConstraintKind::Check,
+                        };
+                        let condition = if kind == ConstraintKind::Check {
+                            col::<Option<String>>(&r, 3)?.map(|s| strip_check_condition(&s))
+                        } else {
+                            None
+                        };
+                        let references = if kind == ConstraintKind::ForeignKey {
+                            match (col::<Option<String>>(&r, 5)?, col::<Option<String>>(&r, 6)?) {
+                                (Some(ref_schema), Some(ref_table)) => Some(ForeignKeyTarget {
+                                    schema: ref_schema,
+                                    table: ref_table,
+                                    columns: col::<Option<Vec<String>>>(&r, 7)?.unwrap_or_default(),
+                                    on_delete: delete_action(col::<Option<i8>>(&r, 8)?.unwrap_or(b' ' as i8))
+                                        .into(),
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        details.constraints.push(ConstraintInfo {
+                            name: col(&r, 0)?,
+                            kind,
+                            columns: col::<Option<Vec<String>>>(&r, 4)?.unwrap_or_default(),
+                            enabled: true,
+                            validated: col(&r, 2)?,
+                            generated_name: false,
+                            condition,
+                            references,
+                        });
+                    }
                 }
 
-                for r in client
-                    .query_typed(
-                        "SELECT con.conname, fn.nspname, fc.relname, \
-                         ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum ORDER BY u.ord), \
-                         ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum ORDER BY u.ord), \
-                         con.confdeltype \
-                         FROM pg_constraint con \
-                         JOIN pg_class fc ON fc.oid = con.conrelid \
-                         JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
-                         WHERE con.confrelid = $1 AND con.contype = 'f' \
-                         ORDER BY fn.nspname, fc.relname, con.conname",
-                        &[(&oid, Type::OID)],
-                    )
-                    .await
-                    .map_err(query_error)?
+                if let Some(ref_rows) = query_optional_rows(
+                    &client,
+                    "SELECT con.conname, fn.nspname, fc.relname, \
+                     ARRAY(SELECT a.attname FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.attnum ORDER BY u.ord), \
+                     ARRAY(SELECT a.attname FROM unnest(con.confkey) WITH ORDINALITY AS u(attnum, ord) JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.attnum ORDER BY u.ord), \
+                     con.confdeltype \
+                     FROM pg_constraint con \
+                     JOIN pg_class fc ON fc.oid = con.conrelid \
+                     JOIN pg_namespace fn ON fn.oid = fc.relnamespace \
+                     WHERE con.confrelid = $1 AND con.contype = 'f' \
+                     ORDER BY fn.nspname, fc.relname, con.conname",
+                    &[(&oid, Type::OID)],
+                    in_tx,
+                    srv,
+                    "describe_details.referenced_by",
+                )
+                .await?
                 {
-                    details.referenced_by.push(ReferencingKey {
-                        name: col(&r, 0)?,
-                        schema: col(&r, 1)?,
-                        table: col(&r, 2)?,
-                        columns: col::<Option<Vec<String>>>(&r, 3)?.unwrap_or_default(),
-                        referenced_columns: col::<Option<Vec<String>>>(&r, 4)?.unwrap_or_default(),
-                        on_delete: delete_action(col::<Option<i8>>(&r, 5)?.unwrap_or(b' ' as i8))
-                            .into(),
-                        enabled: true,
-                    });
+                    for r in ref_rows {
+                        details.referenced_by.push(ReferencingKey {
+                            name: col(&r, 0)?,
+                            schema: col(&r, 1)?,
+                            table: col(&r, 2)?,
+                            columns: col::<Option<Vec<String>>>(&r, 3)?.unwrap_or_default(),
+                            referenced_columns: col::<Option<Vec<String>>>(&r, 4)?.unwrap_or_default(),
+                            on_delete: delete_action(col::<Option<i8>>(&r, 5)?.unwrap_or(b' ' as i8))
+                                .into(),
+                            enabled: true,
+                        });
+                    }
                 }
             }
 
-            // Load triggers for tables, materialized views, AND views (e.g. INSTEAD OF triggers).
-            for r in client
-                .query_typed(
-                    "SELECT t.tgname, t.tgenabled::text, t.tgtype, pg_get_triggerdef(t.oid, true) \
-                     FROM pg_trigger t WHERE t.tgrelid = $1 AND NOT t.tgisinternal ORDER BY t.tgname",
-                    &[(&oid, Type::OID)],
-                )
-                .await
-                .map_err(query_error)?
+            // Load triggers for tables, materialized views, AND views (best-effort on derivatives).
+            if let Some(trg_rows) = query_optional_rows(
+                &client,
+                "SELECT t.tgname, t.tgenabled::text, t.tgtype, pg_get_triggerdef(t.oid, true) \
+                 FROM pg_trigger t WHERE t.tgrelid = $1 AND NOT t.tgisinternal ORDER BY t.tgname",
+                &[(&oid, Type::OID)],
+                in_tx,
+                srv,
+                "describe_details.triggers",
+            )
+            .await?
             {
-                let (timing, event) = decode_pg_trigger_type(col(&r, 2)?);
-                details.triggers.push(TriggerInfo {
-                    name: col(&r, 0)?,
-                    timing,
-                    event,
-                    enabled: col::<Option<String>>(&r, 1)?.as_deref() != Some("D"),
-                    source: col::<Option<String>>(&r, 3)?.unwrap_or_default(),
-                });
+                for r in trg_rows {
+                    let (timing, event) = decode_pg_trigger_type(col(&r, 2)?);
+                    details.triggers.push(TriggerInfo {
+                        name: col(&r, 0)?,
+                        timing,
+                        event,
+                        enabled: col::<Option<String>>(&r, 1)?.as_deref() != Some("D"),
+                        source: col::<Option<String>>(&r, 3)?.unwrap_or_default(),
+                    });
+                }
             }
             Ok(details)
         })
@@ -1087,30 +1342,62 @@ impl DatabaseDriver for PostgresDriver {
         let schema = schema.to_owned();
         self.run_on_rt(async move {
             let client = session.client.lock().await;
+            let in_tx = session.in_tx.load(Ordering::SeqCst);
+            let srv = session.server_label();
+
+            if let Some(rows) = query_optional_rows(
+                &client,
+                "SELECT CASE c.relkind \
+                   WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' WHEN 'f' THEN 'TABLE' \
+                   WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'VIEW' \
+                   WHEN 'S' THEN 'SEQUENCE' END AS kind, \
+                 c.relname, \
+                 COALESCE(ARRAY_AGG(DISTINCT rc.relname ORDER BY rc.relname) FILTER (WHERE rn.oid IS NOT NULL), ARRAY[]::text[]) \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 LEFT JOIN pg_constraint con ON con.conrelid = c.oid AND con.contype = 'f' \
+                 LEFT JOIN pg_class rc ON rc.oid = con.confrelid \
+                 LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace AND rn.nspname = $1 \
+                 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S') \
+                 GROUP BY c.oid, c.relkind, c.relname ORDER BY kind, c.relname",
+                &[(&schema, Type::TEXT)],
+                in_tx,
+                srv,
+                "list_objects",
+            )
+            .await?
+            {
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push(SchemaObject {
+                        kind: col(&r, 0)?,
+                        name: col(&r, 1)?,
+                        references: col::<Option<Vec<String>>>(&r, 2)?.unwrap_or_default(),
+                    });
+                }
+                return Ok(out);
+            }
+
+            // Fallback without FILTER / ARRAY_AGG for older PG forks or minimal pgwire engines.
             let rows = client
                 .query_typed(
                     "SELECT CASE c.relkind \
                        WHEN 'r' THEN 'TABLE' WHEN 'p' THEN 'TABLE' WHEN 'f' THEN 'TABLE' \
                        WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'VIEW' \
                        WHEN 'S' THEN 'SEQUENCE' END AS kind, \
-                     c.relname, \
-                     COALESCE(ARRAY_AGG(DISTINCT rc.relname ORDER BY rc.relname) FILTER (WHERE rn.oid IS NOT NULL), ARRAY[]::text[]) \
+                     c.relname \
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                     LEFT JOIN pg_constraint con ON con.conrelid = c.oid AND con.contype = 'f' \
-                     LEFT JOIN pg_class rc ON rc.oid = con.confrelid \
-                     LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace AND rn.nspname = $1 \
                      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S') \
-                     GROUP BY c.oid, c.relkind, c.relname ORDER BY kind, c.relname",
+                     ORDER BY kind, c.relname",
                     &[(&schema, Type::TEXT)],
                 )
                 .await
-                .map_err(query_error)?;
+                .map_err(|e| query_error_with_context(e, srv, Some("list_objects")))?;
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
                 out.push(SchemaObject {
                     kind: col(&r, 0)?,
                     name: col(&r, 1)?,
-                    references: col::<Option<Vec<String>>>(&r, 2)?.unwrap_or_default(),
+                    references: Vec::new(),
                 });
             }
             Ok(out)
@@ -1130,18 +1417,25 @@ impl DatabaseDriver for PostgresDriver {
         self.run_on_rt(async move {
             let client = session.client.lock().await;
             let in_tx = session.in_tx.load(Ordering::SeqCst);
+            let srv = session.server_label();
             let qname = format!("{}.{}", quote_ident(&schema), quote_ident(&name));
             if kind.eq_ignore_ascii_case("SEQUENCE") {
                 let ddl = read_sequence_ddl(&client, &schema, &name, &qname, in_tx, false).await?;
                 return Ok(ExportedDdl { ddl, foreign_keys: String::new() });
             }
-            let (oid, relkind) =
-                lookup_relation(&client, &schema, &name, "'r', 'p', 'f', 'v', 'm', 'S'")
-                    .await?
-                    .ok_or_else(|| DatabaseError::Query {
-                        message: format!("object {schema}.{name} not found"),
-                        sql_state: None,
-                    })?;
+            let (oid, relkind) = lookup_relation(
+                &client,
+                &schema,
+                &name,
+                "'r', 'p', 'f', 'v', 'm', 'S'",
+                srv,
+                "export_ddl",
+            )
+            .await?
+            .ok_or_else(|| DatabaseError::Query {
+                message: format!("object {schema}.{name} not found"),
+                sql_state: None,
+            })?;
             if relkind == "S" {
                 let ddl = read_sequence_ddl(&client, &schema, &name, &qname, in_tx, true).await?;
                 return Ok(ExportedDdl { ddl, foreign_keys: String::new() });
@@ -1150,7 +1444,7 @@ impl DatabaseDriver for PostgresDriver {
                 let row = client
                     .query_typed_one("SELECT pg_get_viewdef($1::oid, true)", &[(&oid, Type::OID)])
                     .await
-                    .map_err(query_error)?;
+                    .map_err(|e| query_error_with_context(e, srv, Some("export_ddl.view")))?;
                 let def: String = col::<Option<String>>(&row, 0)?.unwrap_or_default();
                 let head = if relkind == "m" {
                     "CREATE MATERIALIZED VIEW"
@@ -1162,7 +1456,7 @@ impl DatabaseDriver for PostgresDriver {
                     foreign_keys: String::new(),
                 });
             }
-            let cols = read_columns_meta_by_oid(&client, oid, in_tx).await?;
+            let cols = read_columns_meta_by_oid(&client, oid, in_tx, srv, "export_ddl").await?;
             let mut col_lines: Vec<String> = cols
                 .iter()
                 .map(|c| {
@@ -1177,46 +1471,54 @@ impl DatabaseDriver for PostgresDriver {
                 })
                 .collect();
             let mut fks = Vec::new();
-            for r in client
-                .query_typed(
-                    "SELECT con.contype::text, con.conname, pg_get_constraintdef(con.oid, true) \
-                     FROM pg_constraint con \
-                     WHERE con.conrelid = $1 AND con.contype IN ('p', 'u', 'c', 'f') \
-                     ORDER BY CASE con.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, con.conname",
-                    &[(&oid, Type::OID)],
-                )
-                .await
-                .map_err(query_error)?
+            if let Some(con_rows) = query_optional_rows(
+                &client,
+                "SELECT con.contype::text, con.conname, pg_get_constraintdef(con.oid, true) \
+                 FROM pg_constraint con \
+                 WHERE con.conrelid = $1 AND con.contype IN ('p', 'u', 'c', 'f') \
+                 ORDER BY CASE con.contype WHEN 'p' THEN 1 WHEN 'u' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, con.conname",
+                &[(&oid, Type::OID)],
+                in_tx,
+                srv,
+                "export_ddl.constraints",
+            )
+            .await?
             {
-                let ct: String = col(&r, 0)?;
-                let cn: String = col(&r, 1)?;
-                let def: String = col::<Option<String>>(&r, 2)?.unwrap_or_default();
-                if ct == "f" {
-                    fks.push(format!("ALTER TABLE {qname} ADD CONSTRAINT {} {def};", quote_ident(&cn)));
-                } else {
-                    col_lines.push(format!("  CONSTRAINT {} {def}", quote_ident(&cn)));
+                for r in con_rows {
+                    let ct: String = col(&r, 0)?;
+                    let cn: String = col(&r, 1)?;
+                    let def: String = col::<Option<String>>(&r, 2)?.unwrap_or_default();
+                    if ct == "f" {
+                        fks.push(format!("ALTER TABLE {qname} ADD CONSTRAINT {} {def};", quote_ident(&cn)));
+                    } else {
+                        col_lines.push(format!("  CONSTRAINT {} {def}", quote_ident(&cn)));
+                    }
                 }
             }
             let mut parts = vec![format!("CREATE TABLE {qname} (\n{}\n);", col_lines.join(",\n"))];
-            for r in client
-                .query_typed(
-                    "SELECT pg_get_indexdef(i.indexrelid) \
-                     FROM pg_index i \
-                     JOIN pg_class ic ON ic.oid = i.indexrelid \
-                     LEFT JOIN pg_constraint con \
-                       ON con.conindid = i.indexrelid \
-                      AND con.conrelid = i.indrelid \
-                      AND con.contype IN ('p', 'u', 'x') \
-                     WHERE i.indrelid = $1 AND con.oid IS NULL \
-                     ORDER BY ic.relname",
-                    &[(&oid, Type::OID)],
-                )
-                .await
-                .map_err(query_error)?
+            if let Some(idx_rows) = query_optional_rows(
+                &client,
+                "SELECT pg_get_indexdef(i.indexrelid) \
+                 FROM pg_index i \
+                 JOIN pg_class ic ON ic.oid = i.indexrelid \
+                 LEFT JOIN pg_constraint con \
+                   ON con.conindid = i.indexrelid \
+                  AND con.conrelid = i.indrelid \
+                  AND con.contype IN ('p', 'u', 'x') \
+                 WHERE i.indrelid = $1 AND con.oid IS NULL \
+                 ORDER BY ic.relname",
+                &[(&oid, Type::OID)],
+                in_tx,
+                srv,
+                "export_ddl.indexes",
+            )
+            .await?
             {
-                let idx_def: String = col::<Option<String>>(&r, 0)?.unwrap_or_default();
-                if !idx_def.trim().is_empty() {
-                    parts.push(format!("{};", idx_def.trim().trim_end_matches(';')));
+                for r in idx_rows {
+                    let idx_def: String = col::<Option<String>>(&r, 0)?.unwrap_or_default();
+                    if !idx_def.trim().is_empty() {
+                        parts.push(format!("{};", idx_def.trim().trim_end_matches(';')));
+                    }
                 }
             }
             Ok(ExportedDdl { ddl: parts.join("\n\n"), foreign_keys: fks.join("\n") })
@@ -1276,13 +1578,14 @@ impl DatabaseDriver for PostgresDriver {
                 st.0 = Some(request.query_id.clone());
             }
 
+            let srv = session.server_label();
             if let Some(cmd) = tx_cmd {
                 match cmd {
                     "begin" => {
                         client
                             .batch_execute(&sql)
                             .await
-                            .map_err(|e| map_cancel_or_query(e, &request.query_id))?;
+                            .map_err(|e| map_cancel_or_query(e, &request.query_id, srv))?;
                         session.in_tx.store(true, Ordering::SeqCst);
                         return Ok(empty_result(request.query_id, None, started, true));
                     }
@@ -1290,7 +1593,7 @@ impl DatabaseDriver for PostgresDriver {
                         let res = client
                             .batch_execute(&sql)
                             .await
-                            .map_err(|e| map_cancel_or_query(e, &request.query_id));
+                            .map_err(|e| map_cancel_or_query(e, &request.query_id, srv));
                         session.in_tx.store(false, Ordering::SeqCst);
                         res?;
                         return Ok(empty_result(request.query_id, None, started, false));
@@ -1305,7 +1608,7 @@ impl DatabaseDriver for PostgresDriver {
                                 if e.is_closed() {
                                     session.in_tx.store(false, Ordering::SeqCst);
                                 }
-                                return Err(map_cancel_or_query(e, &request.query_id));
+                                return Err(map_cancel_or_query(e, &request.query_id, srv));
                             }
                         }
                     }
@@ -1327,7 +1630,21 @@ impl DatabaseDriver for PostgresDriver {
                 )
                 .await
                 {
-                    Ok(res) => res,
+                    Ok(ExtendedOutcome::Done(cols, rows, affected, trunc)) => {
+                        (cols, rows, affected, trunc)
+                    }
+                    Ok(ExtendedOutcome::NeedsTextFallback(type_hints)) => {
+                        execute_simple_streaming(
+                            &client,
+                            &sql,
+                            request.max_rows,
+                            is_read,
+                            &request.query_id,
+                            srv,
+                            Some(&type_hints),
+                        )
+                        .await?
+                    }
                     // Never swallow query cancellation (`57014`); only fall back on extended-protocol
                     // unsupported (`0A000`) outside a transaction.
                     Err(err)
@@ -1340,10 +1657,12 @@ impl DatabaseDriver for PostgresDriver {
                             request.max_rows,
                             is_read,
                             &request.query_id,
+                            srv,
+                            None,
                         )
                         .await?
                     }
-                    Err(err) => return Err(map_cancel_or_query(err, &request.query_id)),
+                    Err(err) => return Err(map_cancel_or_query(err, &request.query_id, srv)),
                 }
             } else {
                 execute_simple_streaming(
@@ -1352,6 +1671,8 @@ impl DatabaseDriver for PostgresDriver {
                     request.max_rows,
                     is_read,
                     &request.query_id,
+                    srv,
+                    None,
                 )
                 .await?
             };
